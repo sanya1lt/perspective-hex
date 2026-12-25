@@ -1,4 +1,6 @@
-# 透视错觉 / Perspective Hex
+# 透视错觉
+
+**简体中文** | [English](README.en.md)
 
 [在线游玩（中文）](https://sanya1lt.github.io/perspective-hex/)　·　[纯图攻略](https://sanya1lt.github.io/perspective-hex/guide.html)
 
@@ -15,23 +17,3 @@
 | 切换已解锁关卡 | X 上一关 / C 下一关 | 点击左侧关卡提示 |
 
 下载后直接打开 `index.html`（中文版）或 `en.html`（英文版）即可离线游玩。
-
----
-
-## Perspective Hex (English)
-
-[Play Online (English)](https://sanya1lt.github.io/perspective-hex/en.html)　·　[Pure-image Walkthrough](https://sanya1lt.github.io/perspective-hex/guide.html)
-
-Walk across visually connected hexagons, place steps, invert perspective, and grab the red flag.
-
-| Action | Keyboard | Mouse |
-| --- | --- | --- |
-| Move | Q W E / A S D | Left-click tile |
-| Place block | I + direction | Right-click neighbor |
-| Crouch / Flip | J | Click figure |
-| Climb down/up wall | J then direction | Click figure then target |
-| Undo | Z | Click top-left block |
-| Reset level | R | Long-press top-left block |
-| Switch unlocked levels | X Prev / C Next | Click left-side hint |
-
-Open `en.html` locally to play offline.
