@@ -1,0 +1,1031 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Perspective Hex</title>
+<style>
+  :root {color-scheme:light;background:#fff}
+  html,body {width:100%;height:100%;margin:0;overflow:hidden;overscroll-behavior:none}
+  canvas {display:block;width:100%;height:100%;touch-action:none;user-select:none;-webkit-tap-highlight-color:transparent}
+</style>
+</head>
+<body>
+<canvas aria-label="Perspective Hex. Move in 6 directions with Q W E / A S D, hold direction + I to place a block, J to crouch/climb or flip, Z to undo, R to reset, X for previous level, C for next level."></canvas>
+<script>
+(() => {
+"use strict";
+const canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d',{alpha:false});
+const R=72, H=88, X=R*1.5, INK='#161616', RED='#f02c2b', PAPER='#fff', MUTED='#b8b8b8';
+const SAVE_KEY='perspective-hex-progress';
+const PI=Math.PI, clamp=(x,a=0,b=1)=>Math.max(a,Math.min(x,b));
+const lerp=(a,b,t)=>a+(b-a)*t, smooth=t=>(t=clamp(t),t*t*(3-2*t));
+const ease=t=>1-(1-clamp(t))**3;
+const mixPoint=(a,b,t)=>({x:lerp(a.x,b.x,t),y:lerp(a.y,b.y,t)});
+const dirs=['q','w','e','a','s','d'];
+const delta=[[-1,-1],[0,-2],[1,-1],[-1,1],[0,2],[1,1]];
+// y 以半格为单位。每块积木升起两节，顶面正好投影到上一格。
+const slot=(q,r)=>({q,y:2*r+1-(q&1)});
+const pos=p=>({x:p.q*X,y:p.y*H/2});
+const index=p=>p.q+','+p.y;
+const same=(p,b)=>!!p && !!b && p.q===b.q && p.y===b.y;
+const shift=(p,i)=>({q:p.q+delta[i][0],y:p.y+delta[i][1]});
+const offset=(p,k)=>({q:p.q,y:p.y+k});
+const levels=[
+  { n:9, rows:6, stock:2, start:[2,3], goal:[7,1], up:false,
+    blocks:Array.from({length:24},(_,i)=>[i%4,Math.floor(i/4)]).concat([[7,1]]) },
+  { n:7, rows:5, stock:1, start:[3,3], goal:[3,1], up:true,
+    blocks:[[0,1],[6,1],[1,1],[5,1],[2,0],[4,0]] },
+  { n:7, rows:5, stock:1, start:[1,3], goal:[3,2], up:false,
+    blocks:[[3,3],[4,1],[3,1],[2,1],[2,2]] },
+  { n:7, rows:5, stock:3, start:[1,2], goal:[5,2], up:true,
+    blocks:[[3,4,10]] }
+];
+let stage, level, floor, map, initial, goal, player, stock, undo, tutorial;
+let intro, action, won, queue=[], route=[], arrows=null, armed=false, pointer=null;
+let unlocked=0, navHint=null, celebrate=null;
+let time=0, width=0, height=0, dpr=1, scale=1, origin, left, compact;
+let held=new Map(), pending=null, lastDirection=5, mouseDown=null, repeatTime=0;
+function readSave(){
+  try{
+    const raw=localStorage.getItem(SAVE_KEY);
+    if(!raw)return {stage:0,unlocked:0};
+    const d=JSON.parse(raw);
+    const u=clamp(Math.floor(+d.unlocked||0),0,levels.length-1);
+    const s=clamp(Math.floor(+d.stage||0),0,u);
+    return {stage:s,unlocked:u};
+  }catch{return {stage:0,unlocked:0}}
+}
+function writeSave(s=stage,u=unlocked){
+  try{localStorage.setItem(SAVE_KEY,JSON.stringify({stage:s,unlocked:u}))}catch{}
+}
+function makeCelebrate(start){
+  let seed=202604;
+  const rand=()=>(seed=(seed*1664525+1013904223)>>>0)/4294967296;
+  const palette=[RED,RED,INK,INK,'#e5a00d','#1672bf'];
+  const particles=[];
+  for(const side of [-1,1]){
+    for(let i=0;i<22;i++){
+      const wave=i>=16?1:0;
+      const spread=(rand()-.5)*1.05;
+      const ang=(side<0?-.78:-PI+.78)+spread;
+      const spd=(wave?155:210)+rand()*(wave?120:185);
+      particles.push({
+        side,
+        delay:wave?260+rand()*120:rand()*75,
+        vx:Math.cos(ang)*spd,
+        vy:Math.sin(ang)*spd-35,
+        rot:rand()*PI*2,
+        vr:(rand()-.5)*8,
+        size:4.2+rand()*4.8,
+        kind:i%4,
+        color:palette[Math.floor(rand()*palette.length)],
+        drift:(rand()-.5)*22,
+        freq:2.4+rand()*2.2,
+        phase:rand()*PI*2
+      });
+    }
+  }
+  return {start,particles};
+}
+const at=p=>map.get(index(p));
+const playerTile=()=>map.get(player.key);
+const topOf=t=>offset(t,-t.h);
+const face=t=>pos(topOf(t));
+function standingPoint(t){
+  const p=face(t);
+  // 坑底的小人落在旗杆左边、靠近前壁的位置。
+  return stage===2&&t===goal ? {x:p.x-18,y:p.y+14} : p;
+}
+const playerPos=()=>standingPoint(playerTile());
+function resize(){
+  width=innerWidth; height=innerHeight; dpr=Math.min(devicePixelRatio||1,3);
+  canvas.width=Math.round(width*dpr); canvas.height=Math.round(height*dpr);
+  layout();
+}
+function layout(){
+  const bw=(level.n-1)*X+2*R;
+  let top=(stage===2?-.5:-1.5)*H, bottom=level.rows*H;
+  if(!intro){
+    for(const t of floor){
+      if(!t.h) continue;
+      const y=(t.y-heightAt(t))*H/2;
+      top=Math.min(top,y-H/2);bottom=Math.max(bottom,y+H/2);
+    }
+  }
+  const bh=bottom-top;
+  compact=width/height<1.10;
+  const gutter=compact?0:172, above=compact?155:0;
+  scale=Math.min(width/(bw+gutter+(compact?55:82)),height/(bh+above+104));
+  origin={x:width/2-(bw/2-R-gutter/2)*scale,y:height/2-(top+bh/2-above/2)*scale};
+  left={x:Math.min(origin.x-(R+166)*scale,Math.max(32*scale,width*.043)),
+        y:Math.min(origin.y+top*scale,Math.max(32*scale,height*.074))};
+  if(compact) left={x:origin.x-R*scale+6*scale,y:origin.y+(top-138)*scale};
+}
+function clearInput(){
+  pending=null; held.clear(); armed=false; queue=[]; route=[]; mouseDown=null; pointer=null;
+  canvas.style.cursor='default';
+}
+function load(n,animate=true,showNav=animate){
+  stage=n; level=levels[n]; clearInput();
+  unlocked=Math.max(unlocked,n);
+  writeSave(n,unlocked);
+  floor=[]; map=new Map(); initial=[];
+  for(let q=0;q<level.n;q++) for(let r=0;r<level.rows;r++){
+    const t={...slot(q,r),h:0,r};
+    t.key=index(t); floor.push(t); map.set(t.key,t);
+  }
+  floor.sort((a,b)=>a.y-b.y||a.q-b.q);
+  goal=at(slot(...level.goal));
+  for(const [q,r,h=2] of level.blocks){
+    const t=at(slot(q,r)); t.h=h; initial.push(t);
+  }
+  player={key:index(slot(...level.start)),crawl:false,inv:false,dir:stage===1?4:5};
+  stock=level.stock; undo=[]; arrows=null; action=won=celebrate=null;
+  tutorial={moved:false,placed:false,crawled:false,show:0};
+  lastDirection=player.dir;
+  intro=null;
+  resize();
+  if(animate){
+    const starts=initial.map((t,i)=>{
+      if(n===0) return t===goal?1570:320+t.r*117+t.q*68;
+      if(n===1) return 340+Math.floor(i/2)*193;
+      if(n===2) return i===0?1190:1810+(i-1)*404;
+      return 345;
+    });
+    const flagAt=[2110,1300,300,2010][n];
+    const dropAt=[2640,1810,3720,2530][n];
+    intro={start:time,starts,flagAt,dropAt,end:dropAt+675};
+    initial.forEach((t,i)=>{t.delay=starts[i]});
+  }
+  navHint=showNav&&(n>=1||unlocked>0)?{start:intro?intro.start+intro.dropAt-175:time}:null;
+}
+function snapshot(){
+  return {player:{...player},stock,heights:floor.map(t=>t.h),tutorial:{...tutorial},lastDirection};
+}
+function restore(s){
+  player={...s.player}; stock=s.stock; tutorial={...s.tutorial}; lastDirection=s.lastDirection;
+  floor.forEach((t,i)=>t.h=s.heights[i]);
+  action=won=arrows=celebrate=null;
+}
+function back(){
+  clearInput();
+  if(undo.length) restore(undo.pop());
+}
+function heightAt(t){
+  if(intro) return rise((time-intro.start-t.delay),t.h,stage===3?148:213);
+  if(won && stage===2 && t===initial[0])return t.h-rise(time-won.start-370,t.h,220);
+  if(action?.kind==='build'&&action.tile===t){
+    const {from}=action;
+    return from+rise(time-action.start,t.h-from,216);
+  }
+  if(won && stage<3 && time>won.fold)
+    return t.h*(1-smooth((time-won.fold)/455));
+  return t.h;
+}
+function rise(elapsed,amount,period){
+  if(!amount||elapsed<=0) return 0;
+  const units=elapsed/period, whole=Math.floor(units);
+  return Math.sign(amount)*Math.min(Math.abs(amount),whole+smooth((units-whole)/.82));
+}
+// 从前往后拾取。落在立面上的点不会穿透到背后的格子。
+function inHex(x,y){return y<=H/2+.001 && x<=R-R*y/H+.001}
+function hit(p){
+  let base=null;
+  for(let pass=0;pass<2;pass++)for(let i=floor.length-1;i>=0;i--){
+    const t=floor[i], dx=Math.abs(p.x-t.q*X);
+    if((t.h<0)!==(pass===0))continue;
+    if(dx>R+.001) continue;
+    const dy=p.y-t.y*H/2;
+    if(!t.h){if(!base&&inHex(dx,Math.abs(dy)))base=t;continue}
+    const reach=H*Math.min(.5,1-dx/R), top=-t.h*H/2;
+    if(dy<Math.min(0,top)-reach-.001 || dy>Math.max(0,top)+reach+.001) continue;
+    return {t,wall:!inHex(dx,Math.abs(dy-top))};
+  }
+  return {t:base,wall:false};
+}
+function surface(p){
+  const pick=hit(pos(p));
+  return !pick.wall&&pick.t&&same(topOf(pick.t),p)?pick.t:null;
+}
+// 共边两侧都能看到顶面就能走，包括高度不等、只在投影中相连的格子。
+function seam(a,b){
+  const u=face(a), v=face(b);
+  for(const f of [.47,.53]){
+    const pick=hit(mixPoint(u,v,f));
+    if(pick.wall||pick.t!==(f<.5?a:b))return false;
+  }
+  return true;
+}
+function pitClosed(){
+  return stage===2 && dirs.every((k,i)=>at(shift(goal,i))?.h===2);
+}
+function canTurn(t){
+  // 三面墙拼成一个完整的倒立六棱柱。正中的分割线也必须存在。
+  return t.h===0 && !(t===goal && pitClosed()) &&
+         [0,1,2].every(i=>(at(shift(t,i))?.h||0)>=2);
+}
+function step(t,d,crawl=player.crawl,inv=player.inv){
+  if(crawl){
+    // 攀爬沿实体格子的侧壁。倒立时重力反向，落点比起点高两节。
+    // 站在倒立块上时，仅 A/S/D 对应可见侧壁，Q/W/E 在背面悬空不可爬。
+    if(inv && t.h<0 && d<3)return null;
+    const near=at(shift(t,d));
+    if(!near || near.h!==t.h+(inv?2:-2))return null;
+    const pit=near===goal && pitClosed();
+    let to=near;
+    if(!pit){
+      const vis=surface(topOf(near));
+      if(vis===near) to=near;
+      // 正立沿前壁（A/S/D）爬下时，若下方被另一块顶面恰好盖住（如未封口前的第三关），落到该顶面上。
+      else if(!inv && d>=3 && vis && vis!==t) to=vis;
+      else return null;
+    }
+    // 正向爬下只落地。能翻面的格子要原地再趴下、站起才会倒立。
+    // 倒立爬回平地或倒立块时保持倒立，爬上正向高块时恢复正向。
+    return {to,kind:'climb',pit,landInv:inv && to.h<=0};
+  }
+  const dest=surface(shift(topOf(t),d));
+  if(dest && dest!==t && seam(t,dest))return {to:dest,kind:'walk'};
+  return null;
+}
+function buildSite(t,d,inv=player.inv){
+  if(stock<=0)return null;
+  const b=at(shift(t,d));
+  if(inv){
+    if(!b || b===goal) return null;
+    // 倒立时沿相反的重力方向搭建，可以嵌入竖直墙面的下沿。
+    if(b.h>2 && t.h===0 && d<3){
+      const ledge=at(offset(b,-2));
+      if(ledge&&ledge.h===0) return {tile:ledge,next:-2,bridge:b};
+    }
+    if(b.h!==t.h||b.h<0)return null;
+    return {tile:b,next:b.h-2};
+  }
+  if(b && b!==goal && b.h>=0 && b.h<=t.h && b.h>=t.h-2 && b.h<10 &&
+     (b.h===0 ? surface(b)===b : surface(topOf(b))===b)){
+    return {tile:b,next:b.h+2};
+  }
+  // 视觉共面放块：若物理底座不可建，但视觉方向 d 存在共面可通行顶面，则可直接在该格加高。
+  const vis=surface(shift(topOf(t),d));
+  if(vis && vis!==t && vis!==goal && vis.h>=0 && vis.h<10 && seam(t,vis)){
+    return {tile:vis,next:vis.h+2};
+  }
+  return null;
+}
+function animate(kind,duration,extra={}){
+  action={kind,start:time,duration,...extra};
+}
+function move(d){
+  const src=playerTile(), hop=step(src,d);
+  if(hop)undo.push(snapshot());
+  lastDirection=d; player.dir=d; armed=false;
+  if(!hop){route=[];animate('bump',145,{d});return false}
+  const from=playerPos(), to=standingPoint(hop.to), first=!tutorial.moved;
+  const startInv=player.inv;
+  player.key=hop.to.key;
+  if(hop.kind==='climb'){
+    repeatTime=Infinity;
+    route=[];
+  }
+  tutorial.moved=true;
+  if(first)tutorial.show=time+170;
+  if(arrows && (hop.to===arrows.tile||time-arrows.start>3600))arrows=null;
+  animate(hop.kind,hop.kind==='climb'?1190:215,
+          {from,to,d,src,dest:hop.to,startInv,landInv:hop.landInv,pit:hop.pit});
+  return true;
+}
+function toggle(){
+  undo.push(snapshot());
+  const was=player.crawl, flip=was&&canTurn(playerTile());
+  tutorial.crawled=true;
+  player.crawl=!was;
+  if(flip)player.inv=!player.inv;
+  armed=false; arrows=null;
+  animate('stance',flip?485:245,{was,flip});
+}
+function build(d){
+  const fromTile=playerTile(), site=buildSite(fromTile,d);
+  armed=false; lastDirection=d;
+  if(!site){player.dir=d;animate('bump',130,{d});return false}
+  undo.push(snapshot());
+  const {tile,next,bridge}=site, from=tile.h, old=playerPos();
+  player.dir=d; player.crawl=false; stock--; tutorial.placed=true;
+  tile.h=next;
+  // 一块向视线中升起的台阶，若正好盖住脚下的面，人会站在新顶面。
+  if(same(topOf(tile),topOf(fromTile)))player.key=tile.key;
+  arrows=null;
+  animate('build',455,{tile,from,old,d,bridge});
+  return true;
+}
+function finishAction(){
+  const a=action; action=null;
+  if(a.kind==='climb'){
+    player.crawl=false;
+    player.inv=a.landInv;
+  }
+  if(a.kind==='build'&&stage===0){
+    const p=topOf(a.tile), joins=[];
+    for(let d=0;d<6;d++){
+      const t=surface(shift(p,d));
+      if(t&&seam(a.tile,t))joins.push(t);
+    }
+    arrows={tile:a.tile,start:time,joins:joins.slice(0,3)};
+  }
+  if(playerTile()===goal && player.inv===level.up && !player.crawl){
+    const pause=stage===2?970:100;
+    won={start:time,grab:time+pause,fold:time+pause+1210,end:time+pause+1700};
+    const nextStage=Math.min(levels.length-1,stage+1);
+    unlocked=Math.max(unlocked,nextStage);
+    writeSave(stage<3?nextStage:stage,unlocked);
+    if(stage===3)celebrate=makeCelebrate(won.grab+120);
+    clearInput();arrows=null;
+  }
+}
+// 鼠标只在当前已经连通的面之间寻路。路径上的每一步都可以撤销。
+function pathTo(dst){
+  const src=playerTile();
+  if(!dst||dst===src)return [];
+  const open=[[src,[]]], seen=new Set([src]);
+  for(let j=0;j<open.length;j++){
+    const [t,path]=open[j];
+    for(let d=0;d<6;d++){
+      const hop=step(t,d);
+      if(!hop||seen.has(hop.to))continue;
+      const next=[...path,d];
+      if(hop.to===dst)return next;
+      if(hop.kind==='walk'){open.push([hop.to,next]);seen.add(hop.to)}
+    }
+  }
+  return [];
+}
+// DRAW
+function line(points,w=3.35,color=INK){
+  ctx.beginPath(); ctx.moveTo(points[0],points[1]);
+  for(let i=2;i<points.length;i+=2)ctx.lineTo(points[i],points[i+1]);
+  ctx.strokeStyle=color;ctx.lineWidth=w;ctx.stroke();
+}
+function poly(points,fill=PAPER,w=3.35,color=INK){
+  ctx.beginPath();ctx.moveTo(points[0],points[1]);
+  for(let i=2;i<points.length;i+=2)ctx.lineTo(points[i],points[i+1]);
+  ctx.closePath();
+  if(fill){ctx.fillStyle=fill;ctx.fill()}
+  if(w>0){ctx.strokeStyle=color;ctx.lineWidth=w;ctx.stroke()}
+}
+function oval(x,y,rx,ry,fill=INK,w=0){
+  ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,PI*2);
+  ctx.fillStyle=fill;ctx.fill();
+  if(w){ctx.lineWidth=w;ctx.strokeStyle=INK;ctx.stroke()}
+}
+function pen(path,w=2.4,color=INK){
+  ctx.strokeStyle=color;ctx.lineWidth=w;ctx.stroke(new Path2D(path));
+}
+const hex=[-R,0,-R/2,-H/2,R/2,-H/2,R,0,R/2,H/2,-R/2,H/2];
+const faces=['#f2f1ef','#faf9f7','#e8e7e5'];
+function prism(x,y,h,noSeam=false){
+  ctx.save();ctx.translate(x,y);
+  if(h<0)ctx.scale(1,-1);
+  const dy=Math.abs(h)*H/2;
+  ctx.translate(0,-dy);
+  if(dy>0){
+    const edge=[[-R,0],[-R/2,H/2],[R/2,H/2],[R,0]];
+    for(let i=0;i<3;i++){
+      const [x0,y0]=edge[i], [x1,y1]=edge[i+1];
+      poly([x0,y0,x1,y1,x1,y1+dy,x0,y0+dy],faces[i]);
+      if(i===1&&noSeam)continue;
+      for(let d=H/2;d<dy-.1;d+=H/2)line([x0,y0+d,x1,y1+d]);
+    }
+  }
+  poly(hex);
+  ctx.restore();
+}
+function flooring(){
+  ctx.beginPath();
+  const drawn=new Set();
+  for(const t of floor){
+    const p=pos(t);
+    for(let i=0;i<12;i+=2){
+      const x=p.x+hex[i], y=p.y+hex[i+1], u=p.x+hex[(i+2)%12],v=p.y+hex[(i+3)%12];
+      const key=(x+u)+','+(y+v);
+      if(drawn.has(key))continue;
+      drawn.add(key);ctx.moveTo(x,y);ctx.lineTo(u,v);
+    }
+  }
+  ctx.lineWidth=3.4;ctx.strokeStyle=INK;ctx.stroke();
+}
+function drawBlock(t){
+  const p=pos(t), h=heightAt(t);
+  if(h)prism(p.x,p.y,h);
+}
+function blocks(foreground){
+  for(const sign of [1,-1])for(const t of floor){
+    if(t.h*sign<=0||t===foreground)continue;
+    drawBlock(t);
+  }
+}
+// 简笔手写字形以笔画绘制，离线使用时不依赖字体文件。
+const strokes={
+ q:'M7 12 Q-2 17 -8 12 C-19 2 -8 -18 3 -14 C14 -12 14 6 7 12 M2 6 L14 18',
+ w:'M-16 -13 Q-14 -1 -9 14 Q-4 4 0 -7 L7 13 Q11 3 16 -14',
+ e:'M9 -14 Q-1 -14 -9 -12 L-10 14 Q1 13 11 12 M-9 0 L6 -1',
+ a:'M-12 14 Q-7 0 0 -14 Q5 -3 12 14 M-8 5 Q-1 4 8 4',
+ s:'M10 -12 C-3 -19 -15 -8 -7 -3 Q-4 -1 4 1 C19 6 6 20 -11 12',
+ d:'M-9 -13 L-9 14 M-10 -13 C14 -17 22 12 -9 14',
+ i:'M-7 -13 L7 -14 M0 -13 L-1 13 M-8 14 L7 13',
+ j:'M-3 -13 L11 -14 M6 -13 L5 7 C5 17 -9 16 -11 7',
+ z:'M-10 -13 L11 -14 Q-1 0 -12 14 L11 13',
+ r:'M-9 14 L-9 -13 C12 -19 18 -1 -8 0 Q-1 2 11 14',
+ x:'M-9 -12 Q-1 -1 10 13 M10 -13 Q-1 0 -10 14',
+ c:'M10 -11 C-7 -18 -16 14 9 13',
+ '+':'M-8 0 L8 -1 M0 -9 L0 8',
+ '×':'M-10 -8 L10 9 M9 -10 Q-1 -1 -10 10',
+ 0:'M2 -14 C-10 -15 -14 15 -1 14 C9 14 13 -14 2 -14',
+ 1:'M-6 -8 L1 -14 L1 14',
+ 2:'M-9 -8 C-6 -18 13 -17 8 -5 Q6 0 -10 14 Q-2 13 11 13',
+ 3:'M-9 -10 C1 -19 18 -9 0 -1 C16 -2 9 21 -10 12',
+ check:'M-21 -1 Q-12 6 -4 17 Q6 -5 22 -24',
+ cross:'M-20 -17 Q-1 -5 20 17 M17 -17 Q1 -6 -16 18'
+};
+function glyph(s,x,y,size=1,angle=0,w=2.55,color=INK){
+  ctx.save();ctx.translate(x,y);ctx.rotate(angle);ctx.scale(size,size);
+  pen(strokes[s],w,color);ctx.restore();
+}
+function script(s,x,y,sz=23,color=INK){
+  ctx.save();ctx.translate(x,y);ctx.rotate(-.021);
+  ctx.font='italic '+sz+'px "Georgia","Palatino Linotype","Book Antiqua",serif';
+  ctx.textAlign='left';ctx.textBaseline='middle';ctx.fillStyle=color;
+  ctx.fillText(s,0,1.5);ctx.restore();
+}
+function legend(key,text,x,y,color=INK){
+  glyph(key,x+10,y,.73,-.036,2.85,color);
+  script(text,x+34,y,22.5,color);
+}
+function navPositions(){
+  if(compact) return [[10,104],[175,104]];
+  if(stage===0) return [[5,336],[5,388]];
+  if(stage===1) return [[5,114],[5,154]];
+  return [[5,150],[5,202]];
+}
+function navAlpha(){
+  if(!navHint)return 0;
+  const age=time-navHint.start;
+  if(age<0)return 0;
+  if(age>5200){navHint=null;return 0}
+  return smooth(age/280)*(1-smooth((age-4450)/750));
+}
+function guide(){
+  ctx.save();ctx.setTransform(dpr*scale,0,0,dpr*scale,dpr*left.x,dpr*left.y);
+  if(intro)ctx.globalAlpha=smooth((time-intro.start-intro.dropAt+175)/415);
+  if(won&&stage<3)ctx.globalAlpha=1-smooth((time-won.grab-850)/350);
+  const alpha=ctx.globalAlpha;
+  ctx.save();ctx.translate(38,23);ctx.scale(.52,.52);prism(0,H,2);ctx.restore();
+  glyph('×',101,45,.92,-.04,2.3);
+  const pop=action?.kind==='build'?Math.sin(PI*clamp((time-action.start)/340)):0;
+  glyph(stock,138,44,1.26+pop*.16,-.055,2.12);
+  if(stage===0&&tutorial.moved){
+    ctx.globalAlpha=alpha*smooth((time-tutorial.show)/250);
+    if(compact){
+      legend('i','Place',234,47);legend('z','Undo',390,47);legend('r','Reset',540,47);
+    }else{
+      legend('i','Place',5,163);legend('z','Undo',5,216);legend('r','Reset',5,269);
+    }
+  }
+  if(stage===1){
+    ctx.globalAlpha=alpha;
+    for(let i=0;i<2;i++){
+      const x=compact?312+i*210:46, y=compact?47:242+i*157;
+      ctx.save();ctx.translate(x,y);ctx.scale(compact?.56:.66,compact?.56:.66);
+      prism(0,H/2,2,i===1);ctx.restore();
+      glyph(i?'cross':'check',x+94,y,1.03,-.08,2.8);
+    }
+  }
+  const na=navAlpha();
+  if(na>0 && !won){
+    ctx.globalAlpha=alpha*na;
+    const [[px,py],[nx,ny]]=navPositions();
+    const prevOn=stage>0, nextOn=stage<levels.length-1&&stage<unlocked;
+    legend('x','Prev',px,py,prevOn?INK:MUTED);
+    legend('c','Next',nx,ny,nextOn?INK:MUTED);
+  }
+  ctx.restore();
+}
+function popper(x,y,side,recoil){
+  ctx.save();
+  ctx.translate(x-side*recoil,y+recoil*.7);
+  ctx.rotate(side<0?-.62:.62);
+  if(side>0)ctx.scale(-1,1);
+  // 极简手绘礼炮筒
+  ctx.beginPath();
+  ctx.moveTo(-14,8);ctx.lineTo(10,-11);ctx.lineTo(15,4);ctx.closePath();
+  ctx.fillStyle=PAPER;ctx.fill();
+  ctx.strokeStyle=INK;ctx.lineWidth=2.4;ctx.lineCap=ctx.lineJoin='round';ctx.stroke();
+  ctx.beginPath();ctx.moveTo(-3,1);ctx.lineTo(4,-6);
+  ctx.strokeStyle=RED;ctx.lineWidth=2.6;ctx.stroke();
+  ctx.beginPath();ctx.moveTo(2,4);ctx.lineTo(9,-3);
+  ctx.strokeStyle=INK;ctx.lineWidth=1.8;ctx.stroke();
+  ctx.restore();
+}
+function celebration(){
+  if(!won||stage!==3||!celebrate)return;
+  const elapsed=time-celebrate.start;
+  if(elapsed<0)return;
+  const appear=smooth(elapsed/420);
+  const fs=Math.round(clamp(scale*34,22,36));
+  const pillarTopY=origin.y-1.5*H*scale;
+  const cx=origin.x+(level.n-1)*X/2*scale;
+  const cy=Math.max(fs*.72+10,Math.min(pillarTopY-fs*.82,height*.18));
+  ctx.save();
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.lineCap=ctx.lineJoin='round';
+
+  // 先测宽确定左右礼炮位置
+  ctx.font='italic 600 '+fs+'px "Georgia","Palatino Linotype","Times New Roman",serif';
+  const mainW=ctx.measureText('Congratulations').width;
+  const bangW=ctx.measureText('!').width;
+  const totalW=mainW+bangW;
+  const popX=Math.min(totalW/2+32,width/2-26);
+
+  // 礼炮彩色纸屑（克制四色，简约几何）
+  for(const p of celebrate.particles){
+    const t=(elapsed-p.delay)/1000;
+    if(t<=0||t>3.9)continue;
+    const drag=(1-Math.exp(-2.6*t))/2.6;
+    const sx=cx+p.side*popX+p.vx*drag+Math.sin(t*p.freq+p.phase)*p.drift*clamp(t/.8);
+    const sy=cy+4+p.vy*drag+92*t*t;
+    const fade=smooth(t/.08)*(1-smooth((t-2.4)/1.4));
+    if(fade<=.01)continue;
+    ctx.save();
+    ctx.globalAlpha=fade;
+    ctx.translate(sx,sy);
+    ctx.rotate(p.rot+p.vr*t);
+    ctx.fillStyle=p.color;ctx.strokeStyle=p.color;
+    const s=p.size;
+    if(p.kind===0){
+      // 飘带短条
+      const flutter=.45+.55*Math.abs(Math.cos(t*7+p.phase));
+      ctx.fillRect(-s,-s*.35*flutter,s*2,s*.7*flutter);
+    }else if(p.kind===1){
+      // 空心小圆
+      ctx.lineWidth=1.8;ctx.beginPath();ctx.arc(0,0,s*.55,0,PI*2);ctx.stroke();
+    }else if(p.kind===2){
+      // 实心小圆点
+      ctx.beginPath();ctx.arc(0,0,s*.42,0,PI*2);ctx.fill();
+    }else{
+      // 四角小星芒
+      ctx.lineWidth=1.8;ctx.beginPath();
+      ctx.moveTo(-s*.75,0);ctx.lineTo(s*.75,0);ctx.moveTo(0,-s*.75);ctx.lineTo(0,s*.75);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 标题 Congratulations! + 两侧简洁礼炮
+  const lift=(1-ease(elapsed/460))*14;
+  const popScale=.92+.08*ease(elapsed/420);
+  const recoil=Math.sin(PI*clamp(elapsed/240))*5;
+  ctx.save();
+  ctx.globalAlpha=appear;
+  ctx.translate(cx,cy+lift);
+  ctx.scale(popScale,popScale);
+  popper(-popX,4,-1,recoil);
+  popper(popX,4,1,recoil);
+  ctx.rotate(-.012);
+  ctx.font='italic 600 '+fs+'px "Georgia","Palatino Linotype","Times New Roman",serif';
+  ctx.textAlign='left';ctx.textBaseline='middle';
+  const tx=-totalW/2;
+  ctx.lineWidth=7;ctx.strokeStyle=PAPER;
+  ctx.strokeText('Congratulations!',tx,0);
+  ctx.fillStyle=INK;
+  ctx.fillText('Congratulations',tx,0);
+  ctx.fillStyle=RED;
+  ctx.fillText('!',tx+mainW,0);
+  ctx.restore();
+  ctx.restore();
+}
+function arrowsOnGround(){
+  if(!arrows || won)return;
+  const {tile,start,joins}=arrows, age=time-start;
+  if(age>4750){arrows=null;return}
+  const end=face(tile);
+  ctx.save();ctx.globalAlpha=smooth(age/170)*(1-smooth((age-4150)/600));
+  for(const t of joins){
+    const p=face(t), dx=end.x-p.x, dy=end.y-p.y;
+    ctx.save();ctx.translate(p.x,p.y);ctx.rotate(Math.atan2(dy,dx));
+    const len=Math.hypot(dx,dy), b=1.6*Math.sin(age*.005);
+    const tail=len*.27+b, tip=len*.79+b;
+    ctx.beginPath();ctx.moveTo(tail,1);
+    ctx.quadraticCurveTo(len*.52,-1,tip,0);
+    ctx.lineWidth=6.9;ctx.strokeStyle=PAPER;ctx.stroke();
+    ctx.lineWidth=2.55;ctx.strokeStyle=INK;ctx.stroke();
+    line([tip-12,-7,tip,0,tip-11,6],2.55);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+function lettering(){
+  if(won)return;
+  ctx.save();
+  if(intro)ctx.globalAlpha=smooth((time-intro.start-intro.dropAt-405)/260);
+  if(stage===0 && !tutorial.placed){
+    const combo=tutorial.moved, t=playerTile();
+    if(combo)ctx.globalAlpha*=smooth((time-tutorial.show)/200);
+    if(action&&action.kind==='walk')ctx.globalAlpha*=smooth((time-action.start-95)/120);
+    for(let d=0;d<6;d++){
+      const across=surface(shift(topOf(t),d));
+      const site=buildSite(t,d);
+      const where=combo?site?.tile:across;
+      if(!where)continue;
+      let p=face(where);
+      if(!combo){
+        glyph(dirs[d],p.x,p.y+(d===1?-6:0),1.04,[-.09,.06,.05,-.05,-.08,.04][d]);
+      }else{
+        const x=p.x+(where.h<t.h?13*delta[d][0]:0),y=p.y+(d===1?-8:0);
+        glyph(dirs[d],x-24,y,.73,-.042,3.05);
+        glyph('+',x+2,y,.71,.02,2.75);
+        glyph('i',x+24,y,.74,-.03,3.05);
+      }
+    }
+  }
+  if(stage===1&&!tutorial.crawled){
+    const p=pos(slot(3,4));
+    glyph('j',p.x-37,p.y,.9,.025,2.6);
+    script('Crouch',p.x-16,p.y,22);
+  }
+  ctx.restore();
+  arrowsOnGround();
+}
+function pennant(x,y,inv,progress=1,size=1,angle=0){
+  if(progress<=0)return;
+  ctx.save();ctx.translate(x,y);ctx.rotate(angle+(inv?PI:0));
+  ctx.scale(size,size);
+  // 第三关的旗杆比半格矮，前排升起后整面旗都在它后面。
+  const small=stage===2, h=(small?38:84)*ease(progress), w=(small?23:39)*smooth((progress-.28)/.65);
+  const cloth=small?.58:1;
+  const wave=Math.sin(time*.0036);
+  ctx.beginPath();ctx.moveTo(0,0);
+  ctx.quadraticCurveTo(.8,-.52*h,-1,-h);
+  ctx.strokeStyle=RED;ctx.lineWidth=small?2.55:3.1;ctx.stroke();
+  if(w>.1){
+    ctx.beginPath();ctx.moveTo(-1,-h+.5);
+    ctx.bezierCurveTo(w*.37,-h+(3+wave*2)*cloth,w*.69,-h+15*cloth,w,-h+(19+wave*2)*cloth);
+    ctx.quadraticCurveTo(w*.47,-h+(28+wave*2)*cloth,0,-h+35*cloth);
+    ctx.closePath();ctx.fillStyle=PAPER;ctx.fill();
+    ctx.lineWidth=small?2.45:2.9;ctx.stroke();
+  }
+  ctx.restore();
+}
+function flag(){
+  const p=face(goal), dt=intro?time-intro.start:0;
+  const shown=intro?clamp((dt-intro.flagAt)/395):1;
+  if(stage===2){
+    if(!won||time<won.grab)pennant(p.x,p.y,false,shown);
+    return;
+  }
+  if(won)return;
+  const shared=playerTile()===goal, prev=action?.src===goal;
+  let t=shared?1:0;
+  if(action?.src&&(shared||prev))t=shared?smooth((time-action.start)/action.duration):1-smooth((time-action.start)/action.duration);
+  pennant(p.x+(level.up?-22:22)*t,p.y,level.up,shown);
+}
+function stickFigure(low,stride,look,grab,bend,reach=0,grip=0,cycle=0){
+  const lean=look<0?-1:1;
+  const breathe=Math.sin(time*.0034)*.7;
+  const sway=grip*2.1*Math.sin(cycle*PI*2);
+  const hipX=-9*low*lean+sway, hipY=-22+low*9+bend*6;
+  const neckX=14*low*lean+reach*lean*4+sway*.5, neckY=-45+low*31+breathe*(1-low)+bend*9;
+  const headX=neckX+10*low*lean, headY=neckY-11.8+9*low;
+  const fx=lean*low, bounce=Math.abs(stride);
+  // 每个支点在墙上停留半个周期，另一侧手脚交替换到下一节。
+  function rung(side){
+    const phase=(cycle+(side>0?.5:0))%1;
+    return 44*(smooth(phase*2)-phase-.25);
+  }
+  for(let i of [-1,1]){
+    const footX=i*(6.4+stride*7+grip*3)-17*fx;
+    const footY=lerp(-Math.max(0,i*stride)*6.5,-5+rung(-i)*.79,grip);
+    const kneeX=(hipX+footX)/2+lean*(low*7+bend*5+Math.max(0,i*stride)*3)+grip*i*(7-footY*.41);
+    line([hipX,hipY,kneeX,(hipY+footY)/2-bounce*1.1-grip*2.3,footX,footY],4.15);
+  }
+  line([hipX,hipY,neckX,neckY],4.05);
+  for(let i of [-1,1]){
+    const lift=i===1?grab:0;
+    const wave=lift*Math.sin(time*.007)*2.1;
+    const handX=lerp(lerp(neckX+i*(11.7-stride*5.2)+fx*4+reach*lean*7,19,lift),i*16.5,grip);
+    const handY=lerp(lerp(neckY+14.2-low*1.3-bend*3-reach*9,-49+wave,lift),-49+rung(i),grip);
+    const elbowX=lerp(neckX,handX,.52)-5*fx+grip*i*5;
+    line([neckX,neckY+3,elbowX,lerp(neckY+3,handY,.55)+low*4+grip*7,handX,handY],3.65);
+  }
+  oval(headX,headY,11.45,11.55,PAPER,3.8);
+  const blink=time%4450>4335;
+  for(const s of [-1,1]){
+    const ex=headX+s*3.1+look*2.35, ey=headY+.6+low*2;
+    if(blink)line([ex-1.1,ey,ex+1.1,ey],1.45);
+    else oval(ex,ey,1.58,1.63);
+  }
+}
+function climbing(a,k){
+  const dir=a.startInv?-1:1;
+  const edge=a.pit?{x:a.to.x,y:a.to.y-H}:
+    {x:(a.from.x+a.to.x)/2,y:(a.from.y+a.to.y-dir*H)/2};
+  const approach=smooth(k/.21), travel=clamp((k-.21)/.55), settle=smooth((k-.76)/.24);
+  const grip=smooth((k-.09)/.16)*(1-smooth((k-.715)/.12));
+  const change=a.startInv!==a.landInv;
+  const roll=change?smooth((k-.75)/.24):0;
+  const p=mixPoint(a.from,edge,approach);
+  p.y+=dir*H*travel;
+  const feet=mixPoint(p,a.to,settle);
+  const angle=(a.startInv?PI:0)+PI*roll;
+  const low=1-smooth((k-.065)/.18)+.78*Math.sin(PI*roll);
+  const bend=.4*Math.sin(PI*settle);
+  ctx.save();ctx.translate(feet.x,feet.y);
+  const shade=1-smooth(k/.20)+smooth((k-.82)/.18);
+  if(shade>0){
+    ctx.save();ctx.globalAlpha=shade;
+    oval(0,1.2*Math.cos(angle),14.7+low*9.5,5.5,'#dedede');
+    ctx.restore();
+  }
+  ctx.rotate(angle);
+  stickFigure(low,0,delta[a.d][0]*Math.cos(angle)*(1-grip),0,bend,0,grip,travel*2);
+  ctx.restore();
+}
+function person(){
+  const a=action, k=a?clamp((time-a.start)/a.duration):1;
+  if(a?.kind==='climb'){climbing(a,k);return}
+  const f=smooth(k), d=player.dir, sign=player.inv?-1:1;
+  let p=playerPos(), low=player.crawl?1:0, stride=0, angle=player.inv?PI:0;
+  let jump=0,bend=0,shadow=1,grab=0,reach=0;
+  let look=delta[d][0];
+  if(!a&&pointer&&!won)look=clamp((pointer.x-p.x)/68,-1,1);
+  if(intro){
+    const elapsed=time-intro.start-intro.dropAt;
+    if(elapsed<0)return;
+    const fall=clamp(elapsed/436);
+    jump=-(1-fall*fall)*(height/scale+100);
+    shadow=fall**3;
+    if(elapsed>=436){
+      bend=Math.sin(PI*clamp((elapsed-436)/124));
+      jump=-7*Math.sin(PI*clamp((elapsed-551)/123));
+    }
+  }
+  if(a){
+    if(a.kind==='walk'){
+      p=mixPoint(a.from,a.to,f);
+      stride=Math.sin(2*PI*k);
+      jump=-sign*Math.abs(stride)*(low?1.9:4.7);
+    }
+    if(a.kind==='stance'){
+      low=a.was?1-f:f;
+      if(a.flip){
+        angle=(player.inv?0:PI)+PI*smooth(k);
+        low=1-smooth((k-.35)/.65);
+        shadow=1-.8*Math.sin(PI*k);
+      }
+    }
+    if(a.kind==='build'){
+      reach=Math.sin(PI*k);bend=.65*reach;
+      if(a.tile===playerTile())jump=-sign*Math.sin(PI*k)*8;
+    }
+    if(a.kind==='bump'){
+      p.x+=delta[d][0]*5.5*Math.sin(PI*k);
+      p.y+=delta[d][1]*2*Math.sin(PI*k);
+    }
+  }
+  if(won){
+    const elapsed=time-won.grab;
+    grab=smooth(elapsed/340);
+    jump=-sign*(Math.sin(PI*clamp((elapsed-225)/440))*24);
+    if(stage<3){
+      const gone=clamp((elapsed-850)/490);
+      jump-=sign*gone*gone*(height/scale+115);
+      shadow=1-gone;
+    }
+    const sway=Math.sin(time*.005)*grab;
+    const flagX=p.x+sign*lerp(stage===2?18:22,19,grab);
+    const flagY=p.y+jump-sign*lerp(stage===2?14:0,32,grab);
+    if(stage!==2||elapsed>=0)
+      pennant(flagX,flagY,player.inv,1,stage===2?1:1-.13*grab,grab*.12+.047*sway);
+  }
+  ctx.save();
+  ctx.translate(p.x,p.y);
+  if(shadow>0){
+    ctx.save();ctx.globalAlpha=shadow;
+    oval(0,1.2*sign,14.7+low*9.5,5.5,'#dedede');
+    ctx.restore();
+  }
+  if(!intro&&!won&&!a&&!player.crawl){
+    const target=pointer?directionFrom(p,pointer):d;
+    const [dx,dy]=delta[target], l=Math.hypot(dx*X,dy*H/2);
+    const stretch=armed?1.28:1;
+    const dotX=dx*X/l*26*stretch,dotY=dy*H/2/l*16*stretch;
+    if(Math.abs(dotX)>3||dotY*sign>0)oval(dotX,dotY,armed?3.7:2.86,armed?3.7:2.86);
+  }
+  ctx.translate(0,jump);ctx.rotate(angle);
+  stickFigure(low,stride,look*sign,grab,bend,reach);
+  ctx.restore();
+}
+function paint(){
+  layout();
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.fillStyle=PAPER;ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.setTransform(dpr*scale,0,0,dpr*scale,dpr*origin.x,dpr*origin.y);
+  ctx.lineCap=ctx.lineJoin='round';
+  flooring();
+  if(stage===2)flag();
+  // 人进入坑口后，前排方块最后绘制。它降下时，站在坑底的人和旗子自然露出。
+  const behind=stage===2 && playerTile()===goal &&
+    (won || (action?.pit && time-action.start>=action.duration*.21));
+  const foreground=behind?initial[0]:null;
+  blocks(foreground);
+  lettering();
+  if(stage!==2)flag();
+  person();
+  if(foreground)drawBlock(foreground);
+  guide();
+  celebration();
+}
+// INPUT
+function directionFrom(p,m){
+  const dx=(m.x-p.x)/X, dy=(m.y-p.y)/(H/2)/Math.sqrt(3);
+  let best=-Infinity, d=0;
+  for(let i=0;i<6;i++){
+    const v=delta[i], dot=v[0]*dx+v[1]/Math.sqrt(3)*dy;
+    if(dot>best){best=dot;d=i}
+  }
+  return d;
+}
+function enqueue(kind,d){
+  route=[];
+  if(queue.length<8)queue.push({kind,d});
+}
+function firePending(){
+  if(!pending)return;
+  enqueue('walk',pending.d);pending=null;
+}
+function locked(){return !!(intro||won)}
+function keyOf(e){
+  return e.code?.startsWith('Key')?e.code.slice(3).toLowerCase():e.key.toLowerCase();
+}
+window.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.altKey||e.metaKey)return;
+  const key=keyOf(e), d=dirs.indexOf(key);
+  if(d<0&&!['i','j','r','z','x','c'].includes(key))return;
+  e.preventDefault();
+  if(e.repeat||held.has(key))return;
+  if(key==='r'){load(stage,false,false);return}
+  if(key==='z'){back();return}
+  if(key==='x'){
+    if(stage>0)load(stage-1,true,true);
+    else if(unlocked>0)navHint={start:time};
+    return;
+  }
+  if(key==='c'){
+    if(stage<levels.length-1&&stage<unlocked)load(stage+1,true,true);
+    else if(stage>=1||unlocked>0)navHint={start:time};
+    return;
+  }
+  if(locked())return;
+  pointer=null;
+  held.set(key,time);
+  if(key==='j'){
+    firePending();armed=false;enqueue('stance');return;
+  }
+  if(key==='i'){
+    // 两种组合顺序均可，轻点 I 也能等下一次方向或点击。
+    if(pending){
+      enqueue('build',pending.d);pending=null;armed=false;repeatTime=Infinity;
+    }else{
+      const down=[...held.keys()].reverse().find(k=>dirs.includes(k));
+      if(down){
+        const i=dirs.indexOf(down);
+        const last=queue.at(-1);
+        if(last&&last.kind==='walk'&&last.d===i)queue.pop();
+        else if(action?.kind==='walk'&&action.d===i && time-action.start<165 && undo.length){
+          restore(undo.pop());
+        }
+        enqueue('build',i);repeatTime=Infinity;armed=false;
+      }else armed=!armed;
+    }
+    return;
+  }
+  firePending();
+  if(armed||held.has('i')){
+    enqueue('build',d);armed=false;repeatTime=Infinity;
+  }else{
+    pending={d,until:time+86};
+    repeatTime=time+377;lastDirection=d;
+  }
+},{passive:false});
+window.addEventListener('keyup',e=>{
+  const key=keyOf(e);
+  if(pending&&dirs[pending.d]===key)firePending();
+  held.delete(key);
+});
+window.addEventListener('blur',clearInput);
+window.addEventListener('resize',resize);
+const coords=e=>({x:(e.clientX-origin.x)/scale,y:(e.clientY-origin.y)/scale});
+function byPointer(m,put){
+  const t=playerTile(), p=playerPos(), pick=hit(m);
+  const bodyY=(m.y-p.y)*(player.inv?-1:1);
+  const onBody=player.crawl?Math.abs(m.x-p.x)<38 && bodyY>-29 && bodyY<7:
+        Math.abs(m.x-p.x)<15 && bodyY>-70 && bodyY<7;
+  if(!put&&!action&&onBody){enqueue('stance');return}
+  if(!pick.t)return;
+  const d=directionFrom(p,m);
+  if(put){
+    let b=d;
+    for(let i=0;i<6;i++){
+      const test=buildSite(t,i);
+      if(test&&(test.tile===pick.t||test.bridge===pick.t)){b=i;break}
+    }
+    armed=false;enqueue('build',b);return;
+  }
+  if(player.crawl){
+    if(pitClosed() && Math.hypot(m.x-pos(goal).x,m.y-pos(goal).y+H)<45){
+      for(let i=0;i<6;i++)if(step(t,i)?.pit){enqueue('walk',i);return}
+    }
+    const hop=step(t,d);
+    if(hop?.pit && Math.hypot(m.x-p.x,m.y-p.y)<153){enqueue('walk',d);return}
+    if(hop?.kind==='climb'&&pick.wall){enqueue('walk',d);return}
+  }
+  if(pick.t===t)return;
+  const path=pathTo(pick.t);
+  queue=[];route=path;
+  if(!path.length&&Math.hypot(m.x-p.x,m.y-p.y)<162)enqueue('walk',d);
+}
+canvas.addEventListener('pointermove',e=>{
+  if(locked())return;
+  pointer=coords(e);
+  if(mouseDown && Math.hypot(mouseDown.x-e.clientX,mouseDown.y-e.clientY)>16)mouseDown=null;
+  canvas.style.cursor=hit(pointer).t?'pointer':'default';
+});
+canvas.addEventListener('pointerleave',()=>{pointer=null});
+canvas.addEventListener('pointerdown',e=>{
+  if(locked()||!e.isPrimary || (e.button!==0&&e.button!==2))return;
+  e.preventDefault();
+  canvas.setPointerCapture(e.pointerId);
+  mouseDown={x:e.clientX,y:e.clientY,start:time,put:e.button===2||armed||held.has('i')};
+});
+canvas.addEventListener('pointerup',e=>{
+  if(!mouseDown||locked())return;
+  const duration=time-mouseDown.start;
+  const put=mouseDown.put||(duration>430&&e.pointerType!=='mouse');
+  mouseDown=null;
+  const gx=(e.clientX-left.x)/scale, gy=(e.clientY-left.y)/scale;
+  if(gx>=-4&&gx<=156&&gy>=-4&&gy<=96){
+    if(duration>650)load(stage,false,false);else back();
+    return;
+  }
+  if(stage===0&&tutorial.moved){
+    const labels=compact?[[234,47],[390,47],[540,47]]:[[5,163],[5,216],[5,269]];
+    const i=labels.findIndex(([x,y])=>gx>=x-5&&gx<x+111&&Math.abs(gy-y)<21);
+    if(i===0){armed=!armed;return}
+    if(i===1){back();return}
+    if(i===2){load(stage,false,false);return}
+  }
+  if(navAlpha()>.15){
+    const [[px,py],[nx,ny]]=navPositions();
+    if(gx>=px-5&&gx<px+120&&Math.abs(gy-py)<21){
+      if(stage>0)load(stage-1,true,true);
+      return;
+    }
+    if(gx>=nx-5&&gx<nx+120&&Math.abs(gy-ny)<21){
+      if(stage<levels.length-1&&stage<unlocked)load(stage+1,true,true);
+      return;
+    }
+  }
+  byPointer(coords(e),put);
+});
+canvas.addEventListener('pointercancel',()=>{mouseDown=null});
+canvas.addEventListener('contextmenu',e=>e.preventDefault());
+function update(){
+  if(intro && time-intro.start>=intro.end)intro=null;
+  if(action&&time-action.start>=action.duration)finishAction();
+  if(won&&stage<3&&time>=won.end){load(stage+1);return}
+  if(locked())return;
+  if(pending&&time>=pending.until)firePending();
+  if(action)return;
+  if(queue.length){
+    const cmd=queue.shift();
+    if(cmd.kind==='build')build(cmd.d);
+    else if(cmd.kind==='stance')toggle();
+    else move(cmd.d);
+  }else if(route.length)move(route.shift());
+  else if(time>=repeatTime&&held.has(dirs[lastDirection])&&!held.has('i')){
+    if(!move(lastDirection))repeatTime=Infinity;
+  }
+}
+let lastPaint=-Infinity;
+function frame(now){
+  time=now;update();
+  if(intro||action||won||arrows||navHint||now-lastPaint>=32){
+    paint();lastPaint=now;
+  }
+  requestAnimationFrame(frame);
+}
+time=performance.now();
+const saved=readSave();unlocked=saved.unlocked;
+load(saved.stage,true,true);paint();requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

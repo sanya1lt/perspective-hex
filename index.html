@@ -11,12 +11,13 @@
 </style>
 </head>
 <body>
-<canvas aria-label="透视错觉。Q W E、A S D 六方向移动，方向加 I 放台阶，J 爬下或站起，Z 撤销，R 重置。"></canvas>
+<canvas aria-label="透视错觉。Q W E、A S D 六方向移动，方向加 I 放台阶，J 爬下或站起，Z 撤销，R 重置，X 上一关，C 下一关。"></canvas>
 <script>
 (() => {
 "use strict";
 const canvas=document.querySelector('canvas'), ctx=canvas.getContext('2d',{alpha:false});
-const R=72, H=88, X=R*1.5, INK='#161616', RED='#f02c2b', PAPER='#fff';
+const R=72, H=88, X=R*1.5, INK='#161616', RED='#f02c2b', PAPER='#fff', MUTED='#b8b8b8';
+const SAVE_KEY='perspective-hex-progress';
 const PI=Math.PI, clamp=(x,a=0,b=1)=>Math.max(a,Math.min(x,b));
 const lerp=(a,b,t)=>a+(b-a)*t, smooth=t=>(t=clamp(t),t*t*(3-2*t));
 const ease=t=>1-(1-clamp(t))**3;
@@ -42,8 +43,51 @@ const levels=[
 ];
 let stage, level, floor, map, initial, goal, player, stock, undo, tutorial;
 let intro, action, won, queue=[], route=[], arrows=null, armed=false, pointer=null;
+let unlocked=0, navHint=null, celebrate=null;
 let time=0, width=0, height=0, dpr=1, scale=1, origin, left, compact;
 let held=new Map(), pending=null, lastDirection=5, mouseDown=null, repeatTime=0;
+function readSave(){
+  try{
+    const raw=localStorage.getItem(SAVE_KEY);
+    if(!raw)return {stage:0,unlocked:0};
+    const d=JSON.parse(raw);
+    const u=clamp(Math.floor(+d.unlocked||0),0,levels.length-1);
+    const s=clamp(Math.floor(+d.stage||0),0,u);
+    return {stage:s,unlocked:u};
+  }catch{return {stage:0,unlocked:0}}
+}
+function writeSave(s=stage,u=unlocked){
+  try{localStorage.setItem(SAVE_KEY,JSON.stringify({stage:s,unlocked:u}))}catch{}
+}
+function makeCelebrate(start){
+  let seed=202604;
+  const rand=()=>(seed=(seed*1664525+1013904223)>>>0)/4294967296;
+  const palette=[RED,RED,INK,INK,'#e5a00d','#1672bf'];
+  const particles=[];
+  for(const side of [-1,1]){
+    for(let i=0;i<22;i++){
+      const wave=i>=16?1:0;
+      const spread=(rand()-.5)*1.05;
+      const ang=(side<0?-.78:-PI+.78)+spread;
+      const spd=(wave?155:210)+rand()*(wave?120:185);
+      particles.push({
+        side,
+        delay:wave?260+rand()*120:rand()*75,
+        vx:Math.cos(ang)*spd,
+        vy:Math.sin(ang)*spd-35,
+        rot:rand()*PI*2,
+        vr:(rand()-.5)*8,
+        size:4.2+rand()*4.8,
+        kind:i%4,
+        color:palette[Math.floor(rand()*palette.length)],
+        drift:(rand()-.5)*22,
+        freq:2.4+rand()*2.2,
+        phase:rand()*PI*2
+      });
+    }
+  }
+  return {start,particles};
+}
 const at=p=>map.get(index(p));
 const playerTile=()=>map.get(player.key);
 const topOf=t=>offset(t,-t.h);
@@ -82,8 +126,10 @@ function clearInput(){
   pending=null; held.clear(); armed=false; queue=[]; route=[]; mouseDown=null; pointer=null;
   canvas.style.cursor='default';
 }
-function load(n,animate=true){
+function load(n,animate=true,showNav=animate){
   stage=n; level=levels[n]; clearInput();
+  unlocked=Math.max(unlocked,n);
+  writeSave(n,unlocked);
   floor=[]; map=new Map(); initial=[];
   for(let q=0;q<level.n;q++) for(let r=0;r<level.rows;r++){
     const t={...slot(q,r),h:0,r};
@@ -95,22 +141,24 @@ function load(n,animate=true){
     const t=at(slot(q,r)); t.h=h; initial.push(t);
   }
   player={key:index(slot(...level.start)),crawl:false,inv:false,dir:stage===1?4:5};
-  stock=level.stock; undo=[]; arrows=null; action=won=null;
+  stock=level.stock; undo=[]; arrows=null; action=won=celebrate=null;
   tutorial={moved:false,placed:false,crawled:false,show:0};
   lastDirection=player.dir;
   intro=null;
   resize();
-  if(!animate)return;
-  const starts=initial.map((t,i)=>{
-    if(n===0) return t===goal?1570:320+t.r*117+t.q*68;
-    if(n===1) return 340+Math.floor(i/2)*193;
-    if(n===2) return i===0?1190:1810+(i-1)*404;
-    return 345;
-  });
-  const flagAt=[2110,1300,300,2010][n];
-  const dropAt=[2640,1810,3720,2530][n];
-  intro={start:time,starts,flagAt,dropAt,end:dropAt+675};
-  initial.forEach((t,i)=>{t.delay=starts[i]});
+  if(animate){
+    const starts=initial.map((t,i)=>{
+      if(n===0) return t===goal?1570:320+t.r*117+t.q*68;
+      if(n===1) return 340+Math.floor(i/2)*193;
+      if(n===2) return i===0?1190:1810+(i-1)*404;
+      return 345;
+    });
+    const flagAt=[2110,1300,300,2010][n];
+    const dropAt=[2640,1810,3720,2530][n];
+    intro={start:time,starts,flagAt,dropAt,end:dropAt+675};
+    initial.forEach((t,i)=>{t.delay=starts[i]});
+  }
+  navHint=showNav&&(n>=1||unlocked>0)?{start:intro?intro.start+intro.dropAt-175:time}:null;
 }
 function snapshot(){
   return {player:{...player},stock,heights:floor.map(t=>t.h),tutorial:{...tutorial},lastDirection};
@@ -118,7 +166,7 @@ function snapshot(){
 function restore(s){
   player={...s.player}; stock=s.stock; tutorial={...s.tutorial}; lastDirection=s.lastDirection;
   floor.forEach((t,i)=>t.h=s.heights[i]);
-  action=won=arrows=null;
+  action=won=arrows=celebrate=null;
 }
 function back(){
   clearInput();
@@ -180,13 +228,22 @@ function canTurn(t){
 function step(t,d,crawl=player.crawl,inv=player.inv){
   if(crawl){
     // 攀爬沿实体格子的侧壁。倒立时重力反向，落点比起点高两节。
+    // 站在倒立块上时，仅 A/S/D 对应可见侧壁，Q/W/E 在背面悬空不可爬。
+    if(inv && t.h<0 && d<3)return null;
     const near=at(shift(t,d));
     if(!near || near.h!==t.h+(inv?2:-2))return null;
     const pit=near===goal && pitClosed();
-    if(!pit && surface(topOf(near))!==near)return null;
+    let to=near;
+    if(!pit){
+      const vis=surface(topOf(near));
+      if(vis===near) to=near;
+      // 正立沿前壁（A/S/D）爬下时，若下方被另一块顶面恰好盖住（如未封口前的第三关），落到该顶面上。
+      else if(!inv && d>=3 && vis && vis!==t) to=vis;
+      else return null;
+    }
     // 正向爬下只落地。能翻面的格子要原地再趴下、站起才会倒立。
-    // 倒立爬回普通格时，落地恢复正向。
-    return {to:near,kind:'climb',pit,landInv:inv && (canTurn(near)||near.h<0)};
+    // 倒立爬回平地或倒立块时保持倒立，爬上正向高块时恢复正向。
+    return {to,kind:'climb',pit,landInv:inv && to.h<=0};
   }
   const dest=surface(shift(topOf(t),d));
   if(dest && dest!==t && seam(t,dest))return {to:dest,kind:'walk'};
@@ -195,8 +252,8 @@ function step(t,d,crawl=player.crawl,inv=player.inv){
 function buildSite(t,d,inv=player.inv){
   if(stock<=0)return null;
   const b=at(shift(t,d));
-  if(!b || b===goal) return null;
   if(inv){
+    if(!b || b===goal) return null;
     // 倒立时沿相反的重力方向搭建，可以嵌入竖直墙面的下沿。
     if(b.h>2 && t.h===0 && d<3){
       const ledge=at(offset(b,-2));
@@ -205,10 +262,16 @@ function buildSite(t,d,inv=player.inv){
     if(b.h!==t.h||b.h<0)return null;
     return {tile:b,next:b.h-2};
   }
-  if(b.h<0 || b.h>t.h || b.h<t.h-2 || b.h>=10)return null;
-  if(b.h===0 && surface(b)!==b)return null;
-  if(b.h && surface(topOf(b))!==b)return null;
-  return {tile:b,next:b.h+2};
+  if(b && b!==goal && b.h>=0 && b.h<=t.h && b.h>=t.h-2 && b.h<10 &&
+     (b.h===0 ? surface(b)===b : surface(topOf(b))===b)){
+    return {tile:b,next:b.h+2};
+  }
+  // 视觉共面放块：若物理底座不可建，但视觉方向 d 存在共面可通行顶面，则可直接在该格加高。
+  const vis=surface(shift(topOf(t),d));
+  if(vis && vis!==t && vis!==goal && vis.h>=0 && vis.h<10 && seam(t,vis)){
+    return {tile:vis,next:vis.h+2};
+  }
+  return null;
 }
 function animate(kind,duration,extra={}){
   action={kind,start:time,duration,...extra};
@@ -272,6 +335,10 @@ function finishAction(){
   if(playerTile()===goal && player.inv===level.up && !player.crawl){
     const pause=stage===2?970:100;
     won={start:time,grab:time+pause,fold:time+pause+1210,end:time+pause+1700};
+    const nextStage=Math.min(levels.length-1,stage+1);
+    unlocked=Math.max(unlocked,nextStage);
+    writeSave(stage<3?nextStage:stage,unlocked);
+    if(stage===3)celebrate=makeCelebrate(won.grab+120);
     clearInput();arrows=null;
   }
 }
@@ -368,6 +435,8 @@ const strokes={
  j:'M-3 -13 L11 -14 M6 -13 L5 7 C5 17 -9 16 -11 7',
  z:'M-10 -13 L11 -14 Q-1 0 -12 14 L11 13',
  r:'M-9 14 L-9 -13 C12 -19 18 -1 -8 0 Q-1 2 11 14',
+ x:'M-9 -12 Q-1 -1 10 13 M10 -13 Q-1 0 -10 14',
+ c:'M10 -11 C-7 -18 -16 14 9 13',
  '+':'M-8 0 L8 -1 M0 -9 L0 8',
  '×':'M-10 -8 L10 9 M9 -10 Q-1 -1 -10 10',
  0:'M2 -14 C-10 -15 -14 15 -1 14 C9 14 13 -14 2 -14',
@@ -377,19 +446,32 @@ const strokes={
  check:'M-21 -1 Q-12 6 -4 17 Q6 -5 22 -24',
  cross:'M-20 -17 Q-1 -5 20 17 M17 -17 Q1 -6 -16 18'
 };
-function glyph(s,x,y,size=1,angle=0,w=2.55){
+function glyph(s,x,y,size=1,angle=0,w=2.55,color=INK){
   ctx.save();ctx.translate(x,y);ctx.rotate(angle);ctx.scale(size,size);
-  pen(strokes[s],w);ctx.restore();
+  pen(strokes[s],w,color);ctx.restore();
 }
-function script(s,x,y,sz=23){
+function script(s,x,y,sz=23,color=INK){
   ctx.save();ctx.translate(x,y);ctx.rotate(-.021);
   ctx.font=sz+'px "KaiTi","Kaiti SC","STKaiti","FangSong","Microsoft YaHei",sans-serif';
-  ctx.textAlign='left';ctx.textBaseline='middle';ctx.fillStyle=INK;
+  ctx.textAlign='left';ctx.textBaseline='middle';ctx.fillStyle=color;
   ctx.fillText(s,0,1.5);ctx.restore();
 }
-function legend(key,text,x,y){
-  glyph(key,x+10,y,.73,-.036,2.85);
-  script(text,x+34,y,22.5);
+function legend(key,text,x,y,color=INK){
+  glyph(key,x+10,y,.73,-.036,2.85,color);
+  script(text,x+34,y,22.5,color);
+}
+function navPositions(){
+  if(compact) return [[10,104],[175,104]];
+  if(stage===0) return [[5,336],[5,388]];
+  if(stage===1) return [[5,114],[5,154]];
+  return [[5,150],[5,202]];
+}
+function navAlpha(){
+  if(!navHint)return 0;
+  const age=time-navHint.start;
+  if(age<0)return 0;
+  if(age>5200){navHint=null;return 0}
+  return smooth(age/280)*(1-smooth((age-4450)/750));
 }
 function guide(){
   ctx.save();ctx.setTransform(dpr*scale,0,0,dpr*scale,dpr*left.x,dpr*left.y);
@@ -409,6 +491,7 @@ function guide(){
     }
   }
   if(stage===1){
+    ctx.globalAlpha=alpha;
     for(let i=0;i<2;i++){
       const x=compact?312+i*210:46, y=compact?47:242+i*157;
       ctx.save();ctx.translate(x,y);ctx.scale(compact?.56:.66,compact?.56:.66);
@@ -416,6 +499,107 @@ function guide(){
       glyph(i?'cross':'check',x+94,y,1.03,-.08,2.8);
     }
   }
+  const na=navAlpha();
+  if(na>0 && !won){
+    ctx.globalAlpha=alpha*na;
+    const [[px,py],[nx,ny]]=navPositions();
+    const prevOn=stage>0, nextOn=stage<levels.length-1&&stage<unlocked;
+    legend('x','上一关',px,py,prevOn?INK:MUTED);
+    legend('c','下一关',nx,ny,nextOn?INK:MUTED);
+  }
+  ctx.restore();
+}
+function popper(x,y,side,recoil){
+  ctx.save();
+  ctx.translate(x-side*recoil,y+recoil*.7);
+  ctx.rotate(side<0?-.62:.62);
+  if(side>0)ctx.scale(-1,1);
+  // 极简手绘礼炮筒
+  ctx.beginPath();
+  ctx.moveTo(-14,8);ctx.lineTo(10,-11);ctx.lineTo(15,4);ctx.closePath();
+  ctx.fillStyle=PAPER;ctx.fill();
+  ctx.strokeStyle=INK;ctx.lineWidth=2.4;ctx.lineCap=ctx.lineJoin='round';ctx.stroke();
+  ctx.beginPath();ctx.moveTo(-3,1);ctx.lineTo(4,-6);
+  ctx.strokeStyle=RED;ctx.lineWidth=2.6;ctx.stroke();
+  ctx.beginPath();ctx.moveTo(2,4);ctx.lineTo(9,-3);
+  ctx.strokeStyle=INK;ctx.lineWidth=1.8;ctx.stroke();
+  ctx.restore();
+}
+function celebration(){
+  if(!won||stage!==3||!celebrate)return;
+  const elapsed=time-celebrate.start;
+  if(elapsed<0)return;
+  const appear=smooth(elapsed/420);
+  const fs=Math.round(clamp(scale*34,22,36));
+  const pillarTopY=origin.y-1.5*H*scale;
+  const cx=origin.x+(level.n-1)*X/2*scale;
+  const cy=Math.max(fs*.72+10,Math.min(pillarTopY-fs*.82,height*.18));
+  ctx.save();
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.lineCap=ctx.lineJoin='round';
+
+  // 先测宽确定左右礼炮位置
+  ctx.font='italic 600 '+fs+'px "Georgia","Palatino Linotype","Times New Roman",serif';
+  const mainW=ctx.measureText('Congratulations').width;
+  const bangW=ctx.measureText('!').width;
+  const totalW=mainW+bangW;
+  const popX=Math.min(totalW/2+32,width/2-26);
+
+  // 礼炮彩色纸屑（克制四色，简约几何）
+  for(const p of celebrate.particles){
+    const t=(elapsed-p.delay)/1000;
+    if(t<=0||t>3.9)continue;
+    const drag=(1-Math.exp(-2.6*t))/2.6;
+    const sx=cx+p.side*popX+p.vx*drag+Math.sin(t*p.freq+p.phase)*p.drift*clamp(t/.8);
+    const sy=cy+4+p.vy*drag+92*t*t;
+    const fade=smooth(t/.08)*(1-smooth((t-2.4)/1.4));
+    if(fade<=.01)continue;
+    ctx.save();
+    ctx.globalAlpha=fade;
+    ctx.translate(sx,sy);
+    ctx.rotate(p.rot+p.vr*t);
+    ctx.fillStyle=p.color;ctx.strokeStyle=p.color;
+    const s=p.size;
+    if(p.kind===0){
+      // 飘带短条
+      const flutter=.45+.55*Math.abs(Math.cos(t*7+p.phase));
+      ctx.fillRect(-s,-s*.35*flutter,s*2,s*.7*flutter);
+    }else if(p.kind===1){
+      // 空心小圆
+      ctx.lineWidth=1.8;ctx.beginPath();ctx.arc(0,0,s*.55,0,PI*2);ctx.stroke();
+    }else if(p.kind===2){
+      // 实心小圆点
+      ctx.beginPath();ctx.arc(0,0,s*.42,0,PI*2);ctx.fill();
+    }else{
+      // 四角小星芒
+      ctx.lineWidth=1.8;ctx.beginPath();
+      ctx.moveTo(-s*.75,0);ctx.lineTo(s*.75,0);ctx.moveTo(0,-s*.75);ctx.lineTo(0,s*.75);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 标题 Congratulations! + 两侧简洁礼炮
+  const lift=(1-ease(elapsed/460))*14;
+  const popScale=.92+.08*ease(elapsed/420);
+  const recoil=Math.sin(PI*clamp(elapsed/240))*5;
+  ctx.save();
+  ctx.globalAlpha=appear;
+  ctx.translate(cx,cy+lift);
+  ctx.scale(popScale,popScale);
+  popper(-popX,4,-1,recoil);
+  popper(popX,4,1,recoil);
+  ctx.rotate(-.012);
+  ctx.font='italic 600 '+fs+'px "Georgia","Palatino Linotype","Times New Roman",serif';
+  ctx.textAlign='left';ctx.textBaseline='middle';
+  const tx=-totalW/2;
+  ctx.lineWidth=7;ctx.strokeStyle=PAPER;
+  ctx.strokeText('Congratulations!',tx,0);
+  ctx.fillStyle=INK;
+  ctx.fillText('Congratulations',tx,0);
+  ctx.fillStyle=RED;
+  ctx.fillText('!',tx+mainW,0);
+  ctx.restore();
   ctx.restore();
 }
 function arrowsOnGround(){
@@ -657,6 +841,7 @@ function paint(){
   person();
   if(foreground)drawBlock(foreground);
   guide();
+  celebration();
 }
 // INPUT
 function directionFrom(p,m){
@@ -683,11 +868,21 @@ function keyOf(e){
 window.addEventListener('keydown',e=>{
   if(e.ctrlKey||e.altKey||e.metaKey)return;
   const key=keyOf(e), d=dirs.indexOf(key);
-  if(d<0&&!['i','j','r','z'].includes(key))return;
+  if(d<0&&!['i','j','r','z','x','c'].includes(key))return;
   e.preventDefault();
   if(e.repeat||held.has(key))return;
-  if(key==='r'){load(stage,false);return}
+  if(key==='r'){load(stage,false,false);return}
   if(key==='z'){back();return}
+  if(key==='x'){
+    if(stage>0)load(stage-1,true,true);
+    else if(unlocked>0)navHint={start:time};
+    return;
+  }
+  if(key==='c'){
+    if(stage<levels.length-1&&stage<unlocked)load(stage+1,true,true);
+    else if(stage>=1||unlocked>0)navHint={start:time};
+    return;
+  }
   if(locked())return;
   pointer=null;
   held.set(key,time);
@@ -777,7 +972,7 @@ canvas.addEventListener('pointerup',e=>{
   mouseDown=null;
   const gx=(e.clientX-left.x)/scale, gy=(e.clientY-left.y)/scale;
   if(gx>=-4&&gx<=156&&gy>=-4&&gy<=96){
-    if(duration>650)load(stage,false);else back();
+    if(duration>650)load(stage,false,false);else back();
     return;
   }
   if(stage===0&&tutorial.moved){
@@ -785,7 +980,18 @@ canvas.addEventListener('pointerup',e=>{
     const i=labels.findIndex(([x,y])=>gx>=x-5&&gx<x+111&&Math.abs(gy-y)<21);
     if(i===0){armed=!armed;return}
     if(i===1){back();return}
-    if(i===2){load(stage,false);return}
+    if(i===2){load(stage,false,false);return}
+  }
+  if(navAlpha()>.15){
+    const [[px,py],[nx,ny]]=navPositions();
+    if(gx>=px-5&&gx<px+120&&Math.abs(gy-py)<21){
+      if(stage>0)load(stage-1,true,true);
+      return;
+    }
+    if(gx>=nx-5&&gx<nx+120&&Math.abs(gy-ny)<21){
+      if(stage<levels.length-1&&stage<unlocked)load(stage+1,true,true);
+      return;
+    }
   }
   byPointer(coords(e),put);
 });
@@ -811,12 +1017,14 @@ function update(){
 let lastPaint=-Infinity;
 function frame(now){
   time=now;update();
-  if(intro||action||won||arrows||now-lastPaint>=32){
+  if(intro||action||won||arrows||navHint||now-lastPaint>=32){
     paint();lastPaint=now;
   }
   requestAnimationFrame(frame);
 }
-time=performance.now();load(0);paint();requestAnimationFrame(frame);
+time=performance.now();
+const saved=readSave();unlocked=saved.unlocked;
+load(saved.stage,true,true);paint();requestAnimationFrame(frame);
 })();
 </script>
 </body>
